@@ -38,6 +38,7 @@
     }
     input:focus, select:focus, textarea:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(11,78,162,.14); }
     input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--blue); cursor: pointer; flex-shrink: 0; }
+    .file-hidden { position: fixed; top: -9999px; left: -9999px; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 
     /* Shell & Sidebar */
     .shell { display: flex; min-height: 100vh; }
@@ -2012,7 +2013,7 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
       const f = inp.files && inp.files[0]; if (!f) return;
       const v = DB.vehicles.find(x => x.id === vid); if (!v) return;
       if (!v.docs[k]) v.docs[k] = { exp: '', img: null };
-      if (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')) {
+      if (isPdfFileObj(f)) {
         try {
           toast('Reading PDF page...');
           const pdfPages = await extractPdfPagesToImages(f);
@@ -2043,12 +2044,13 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
     }
 
     async function uploadVehCompletePDF(vid, inp) {
-      const f = inp.files && inp.files[0]; if (!f) return;
+      const files = inp.files && inp.files.length ? Array.from(inp.files) : [];
+      if (!files.length) return;
       const v = DB.vehicles.find(x => x.id === vid); if (!v) return;
       const defs = v.type === 'TR' ? TR_DOCS : PM_DOCS;
       try {
         toast('Reading Complete PDF pages...');
-        const pages = await extractPdfPagesToImages(f);
+        const pages = await extractFilesToPages(files);
         if (!pages.length) return toast('No pages found in PDF', true);
         const orderKeys = defs.map(d => d.k);
         const used = new Set();
@@ -2256,7 +2258,7 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
               <div class="card-sub">Driver: ${esc(v.driverName || 'Unassigned')} • Location: ${esc(v.location || '—')} • Clean Scan PDFs</div></div>
             </div>
             <div class="row">
-              <label class="btn btn-purple-soft btn-sm" style="cursor:pointer;">📄 Upload Complete PDF (Auto-Split)<input type="file" accept=".pdf,application/pdf" style="display:none;" onchange="uploadVehCompletePDF('${v.id}',this)"/></label>
+              <label class="btn btn-purple-soft btn-sm" style="cursor:pointer;">📄 Upload Complete PDF (Auto-Split)<input type="file" multiple class="file-hidden" onchange="uploadVehCompletePDF('${v.id}',this)"/></label>
               <button class="btn btn-orange-soft btn-sm" onclick="openEditVehModal('${v.id}')">✏️ Edit</button>
               <button class="btn btn-dark btn-sm" onclick="openVehCompletePDF('${v.id}',false)">👁️ Complete PDF</button>
               <button class="btn btn-green btn-sm" onclick="openVehCompletePDF('${v.id}',true)">📤 Send PDF</button>
@@ -2275,7 +2277,7 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
                 </div>
               </div>
               <div class="row">
-                <label class="btn btn-blue-soft btn-xs" style="cursor:pointer;">⬆️ Upload<input type="file" accept="image/*,.pdf,application/pdf" style="display:none;" onchange="upVehDoc('${v.id}','${d.k}',this)"/></label>
+                <label class="btn btn-blue-soft btn-xs" style="cursor:pointer;">⬆️ Upload<input type="file" class="file-hidden" onchange="upVehDoc('${v.id}','${d.k}',this)"/></label>
                 ${doc.img ? `<button class="btn btn-orange-soft btn-xs" onclick="openSwapVehDocModal('${v.id}','${d.k}')">🔄 Swap</button>` : ''}
                 <button class="btn btn-green-soft btn-xs" onclick="renderDocPagesToPDF([{img:DB.vehicles.find(x=>x.id==='${v.id}').docs['${d.k}']?.img||null,slotLabel:'${esc(v.plate)} - ${esc(d.l)}'}],'${safeFile(v.plate + '_' + d.l)}.pdf',true)">📤 PDF</button>
                 ${doc.img ? `<button class="btn btn-red-soft btn-xs" onclick="DB.vehicles.find(x=>x.id==='${v.id}').docs['${d.k}'].img=null;saveDB();render()">🗑️</button>` : ''}
@@ -2497,64 +2499,122 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
     }
 
     let _pdfJsLoading = null;
-    function loadScriptUrl(url) {
+    function loadScriptUrl(url, timeoutMs) {
       return new Promise((resolve, reject) => {
         const s = document.createElement('script');
+        let done = false;
+        const t = setTimeout(() => {
+          if (done) return;
+          done = true;
+          try { s.remove(); } catch (e) {}
+          reject(new Error('Script load timeout'));
+        }, timeoutMs || 15000);
         s.src = url;
-        s.onload = resolve;
-        s.onerror = reject;
+        s.async = true;
+        s.crossOrigin = 'anonymous';
+        s.onload = () => { if (!done) { done = true; clearTimeout(t); resolve(); } };
+        s.onerror = () => { if (!done) { done = true; clearTimeout(t); try { s.remove(); } catch (e) {} reject(new Error('Script load failed')); } };
         document.head.appendChild(s);
       });
     }
 
     function ensurePdfJs() {
-      if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+      if (window.pdfjsLib && window.pdfjsWorker) return Promise.resolve(window.pdfjsLib);
       if (_pdfJsLoading) return _pdfJsLoading;
       _pdfJsLoading = (async () => {
-        const urls = [
-          'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
-          'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js'
+        const cdns = [
+          {
+            lib: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
+            worker: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'
+          },
+          {
+            lib: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js',
+            worker: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js'
+          },
+          {
+            lib: 'https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.min.js',
+            worker: 'https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.worker.min.js'
+          }
         ];
-        for (const u of urls) {
+        for (const c of cdns) {
           try {
-            await loadScriptUrl(u);
+            if (!window.pdfjsLib) await loadScriptUrl(c.lib, 15000);
+            if (!window.pdfjsWorker) await loadScriptUrl(c.worker, 15000);
             if (window.pdfjsLib) {
-              window.pdfjsLib.GlobalWorkerOptions.workerSrc = '';
+              if (window.pdfjsLib.GlobalWorkerOptions) {
+                window.pdfjsLib.GlobalWorkerOptions.workerSrc = c.worker;
+              }
               return window.pdfjsLib;
             }
           } catch (e) {}
         }
         _pdfJsLoading = null;
-        throw new Error('Internet connection needed once to read PDF files');
+        throw new Error('Internet connection required once to load PDF reader');
       })();
       return _pdfJsLoading;
     }
 
+    function isPdfFileObj(file) {
+      if (!file) return false;
+      const t = String(file.type || '').toLowerCase();
+      const n = String(file.name || '').toLowerCase();
+      return t === 'application/pdf' || t.includes('pdf') || n.endsWith('.pdf');
+    }
+
     function readFileAsArrayBuffer(file) {
-      if (file.arrayBuffer) return file.arrayBuffer();
       return new Promise((res, rej) => {
-        const r = new FileReader();
-        r.onload = () => res(r.result);
-        r.onerror = rej;
-        r.readAsArrayBuffer(file);
+        try {
+          const r = new FileReader();
+          r.onload = () => res(r.result);
+          r.onerror = () => rej(new Error('Could not read file from phone storage'));
+          r.readAsArrayBuffer(file);
+        } catch (err) {
+          if (file && file.arrayBuffer) file.arrayBuffer().then(res).catch(rej);
+          else rej(err);
+        }
       });
     }
 
     async function extractPdfPagesToImages(file) {
-      const pdfjs = await ensurePdfJs();
+      if (!file) throw new Error('No file selected');
+      if (file.size === 0) throw new Error('Selected file is empty (if in iCloud, download it first)');
       const buf = await readFileAsArrayBuffer(file);
       const data = new Uint8Array(buf);
-      const pdf = await pdfjs.getDocument({ data, disableWorker: true, isEvalSupported: false }).promise;
+      // Detect PDF magic header (%PDF) even if phone strips .pdf extension or MIME type
+      let hasPdfHeader = false;
+      const maxCheck = Math.min(data.length - 4, 1024);
+      for (let i = 0; i <= maxCheck; i++) {
+        if (data[i] === 0x25 && data[i + 1] === 0x50 && data[i + 2] === 0x44 && data[i + 3] === 0x46) {
+          hasPdfHeader = true;
+          break;
+        }
+      }
+      if (!hasPdfHeader) {
+        // Fallback: if user picked a photo instead of a PDF, treat it as 1 page
+        const imgUrl = await compressImageFile(file);
+        return [{ img: imgUrl, text: '' }];
+      }
+
+      toast('Loading PDF reader...');
+      const pdfjs = await ensurePdfJs();
+      const loadingTask = pdfjs.getDocument({
+        data,
+        disableWorker: true,
+        isEvalSupported: false,
+        useSystemFonts: true,
+        stopAtErrors: false
+      });
+      const pdf = await loadingTask.promise;
       const results = [];
       for (let p = 1; p <= pdf.numPages; p++) {
         toast(`Reading PDF page ${p} of ${pdf.numPages}...`);
         const page = await pdf.getPage(p);
         const baseVp = page.getViewport({ scale: 1 });
-        const scale = Math.min(1.8, 980 / Math.max(baseVp.width, 1));
+        const scale = Math.min(1.55, 920 / Math.max(baseVp.width, 1));
         const vp = page.getViewport({ scale });
         const c = document.createElement('canvas');
-        c.width = Math.round(vp.width);
-        c.height = Math.round(vp.height);
+        c.width = Math.max(1, Math.round(vp.width));
+        c.height = Math.max(1, Math.round(vp.height));
         const ctx = c.getContext('2d');
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, c.width, c.height);
@@ -2566,9 +2626,28 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
         } catch (e) {}
         const img = c.toDataURL('image/jpeg', 0.80);
         c.width = 0; c.height = 0;
+        try { page.cleanup(); } catch (e) {}
         results.push({ img, text });
+        // Yield briefly so iPhone Safari stays responsive on large PDFs
+        await new Promise(r => setTimeout(r, 15));
       }
+      try { await pdf.destroy(); } catch (e) {}
       return results;
+    }
+
+    async function extractFilesToPages(fileList) {
+      const files = Array.from(fileList || []);
+      const allPages = [];
+      for (const f of files) {
+        if (isPdfFileObj(f) || !String(f.type || '').startsWith('image/')) {
+          const pgs = await extractPdfPagesToImages(f);
+          pgs.forEach(pg => allPages.push(pg));
+        } else {
+          const img = await compressImageFile(f);
+          allPages.push({ img, text: '' });
+        }
+      }
+      return allPages;
     }
 
     function getDrvDocPages(d, docDef) {
@@ -2596,7 +2675,7 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
           toast('Processing Medical file(s)...');
           const allPages = [];
           for (const f of files) {
-            if (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')) {
+            if (isPdfFileObj(f)) {
               const pdfPages = await extractPdfPagesToImages(f);
               pdfPages.forEach(pg => allPages.push(pg.img));
             } else {
@@ -2616,7 +2695,7 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
 
       const f = files[0];
       let imgData = null;
-      if (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')) {
+      if (isPdfFileObj(f)) {
         try {
           toast('Reading PDF page...');
           const pdfPages = await extractPdfPagesToImages(f);
@@ -2658,11 +2737,12 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
     }
 
     async function uploadDriverCompletePDF(did, inp) {
-      const f = inp.files && inp.files[0]; if (!f) return;
+      const files = inp.files && inp.files.length ? Array.from(inp.files) : [];
+      if (!files.length) return;
       const d = DB.drivers.find(x => x.id === did); if (!d) return;
       try {
         toast('Reading Complete PDF pages...');
-        const pages = await extractPdfPagesToImages(f);
+        const pages = await extractFilesToPages(files);
         if (!pages.length) return toast('No pages found in PDF', true);
         const orderKeys = ['civilId', 'rop', 'opal', 'h2s', 'tanker'];
         const used = new Set();
@@ -2882,7 +2962,7 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
               </div>
             </div>
             <div class="row">
-              <label class="btn btn-purple-soft btn-sm" style="cursor:pointer;">📄 Upload Complete PDF (Auto-Split)<input type="file" accept=".pdf,application/pdf" style="display:none;" onchange="uploadDriverCompletePDF('${d.id}',this)"/></label>
+              <label class="btn btn-purple-soft btn-sm" style="cursor:pointer;">📄 Upload Complete PDF (Auto-Split)<input type="file" multiple class="file-hidden" onchange="uploadDriverCompletePDF('${d.id}',this)"/></label>
               <button class="btn btn-orange-soft btn-sm" onclick="openEditDrvModal('${d.id}')">✏️ Edit</button>
               <button class="btn btn-dark btn-sm" onclick="openDrvCompletePDF('${d.id}',false)">👁️ Complete PDF</button>
               <button class="btn btn-green btn-sm" onclick="openDrvCompletePDF('${d.id}',true)">📤 Send PDF</button>
@@ -2907,7 +2987,7 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
                 </div>
               </div>
               <div class="row">
-                <label class="btn btn-blue-soft btn-xs" style="cursor:pointer;">${isMed ? '⬆️ Upload PDF / Photos' : '⬆️ Upload'}<input type="file" accept="image/*,.pdf,application/pdf" ${isMed ? 'multiple' : ''} style="display:none;" onchange="upDrvDoc('${d.id}','${x.k}',this)"/></label>
+                <label class="btn btn-blue-soft btn-xs" style="cursor:pointer;">${isMed ? '⬆️ Upload PDF / Photos' : '⬆️ Upload'}<input type="file" ${isMed ? 'multiple' : ''} class="file-hidden" onchange="upDrvDoc('${d.id}','${x.k}',this)"/></label>
                 ${doc.img ? `<button class="btn btn-orange-soft btn-xs" onclick="openSwapDrvDocModal('${d.id}','${x.k}')">🔄 Swap</button>` : ''}
                 <button class="btn btn-green-soft btn-xs" onclick="openDrvSingleDocPDF('${d.id}','${x.k}',true)">📤 PDF</button>
                 ${doc.img ? `<button class="btn btn-red-soft btn-xs" onclick="const u=DB.drivers.find(z=>z.id==='${d.id}').docs['${x.k}'];u.img=null;u.pages=[];saveDB();render()">🗑️</button>` : ''}
@@ -3361,7 +3441,7 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
     async function onScannerFileInput(slotNum, inp) {
       const f = inp.files && inp.files[0]; if (!f) return;
       let imgUrl = null;
-      if (f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')) {
+      if (isPdfFileObj(f)) {
         try {
           toast('Reading PDF page...');
           const pgs = await extractPdfPagesToImages(f);
@@ -4432,10 +4512,97 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
     }
 
     async function upF37Bill(inp) {
-      const f = inp.files && inp.files[0]; if (!f) return;
+      const files = inp.files && inp.files.length ? Array.from(inp.files) : [];
+      if (!files.length) return;
       if (!f37.bills) f37.bills = [];
-      f37.bills.push(await compressImageFile(f));
-      render(); toast('Bill photo attached');
+      try {
+        toast('Processing bill file(s)...');
+        const pages = await extractFilesToPages(files);
+        if (!pages.length) return toast('No pages found', true);
+        pages.forEach(pg => f37.bills.push(pg.img));
+        render();
+        toast(`Attached ${pages.length} bill page(s) to F-37!`);
+      } catch (err) {
+        toast(err.message || 'Could not read bill file', true);
+      }
+      inp.value = '';
+    }
+
+    let _splitMaintPdfCtx = null;
+    async function uploadMaintCompletePDF(targetMode, inp) {
+      const files = inp.files && inp.files.length ? Array.from(inp.files) : [];
+      if (!files.length) return;
+      try {
+        toast('Reading Maintenance PDF pages...');
+        const pages = await extractFilesToPages(files);
+        if (!pages.length) return toast('No pages found in PDF', true);
+
+        const defaultTarget = (targetMode === 'f37') ? 'current_f37' : ((DB.f37s[0] && DB.f37s[0].id) || 'new_f37');
+        const items = pages.map(pg => ({ img: pg.img, target: defaultTarget }));
+        _splitMaintPdfCtx = { mode: targetMode, items };
+
+        const f37Options = (DB.f37s || []).map(m =>
+          `<option value="${m.id}">🛠️ Attach to F-37 NO ${esc(m.formNo)} (${esc(f37UnitLabel(m))})</option>`
+        ).join('');
+
+        openModal(`📄 Auto-Split Maintenance PDF (${pages.length} Pages)`, `
+          <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
+            Choose where to attach each PDF page (Bill / Invoice / Checklist), then tap <strong>Save All Selected Pages</strong>.
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
+            ${items.map((it, idx) => `<div style="display:flex;align-items:center;gap:10px;padding:8px;border:1px solid var(--border);border-radius:10px;background:#f8fafc;">
+              <img src="${it.img}" style="width:68px;height:52px;object-fit:cover;border-radius:6px;border:1px solid #cbd5e1;flex-shrink:0;"/>
+              <div style="flex:1;">
+                <strong style="font-size:12.5px;">Page ${idx + 1}</strong>
+                <select style="margin-top:4px;padding:6px 8px;font-size:12px;" onchange="_splitMaintPdfCtx.items[${idx}].target=this.value">
+                  ${targetMode === 'f37' ? `<option value="current_f37" ${it.target==='current_f37'?'selected':''}>🧾 Attach to Current F-37 (NO ${esc(f37.formNo)})</option>` : ''}
+                  ${f37Options}
+                  <option value="new_f37" ${it.target==='new_f37'?'selected':''}>➕ Open in New F-37 Form</option>
+                  <option value="skip" ${it.target==='skip'?'selected':''}>⏭️ Skip / Don't Save</option>
+                </select>
+              </div>
+            </div>`).join('')}
+          </div>
+          <button class="btn btn-green" style="width:100%;" onclick="applySplitMaintPDF()">✅ Save All Selected Pages</button>
+        `);
+      } catch (err) {
+        toast(err.message || 'Could not read Maintenance PDF', true);
+      }
+      inp.value = '';
+    }
+
+    function applySplitMaintPDF() {
+      if (!_splitMaintPdfCtx) return;
+      const { items } = _splitMaintPdfCtx;
+      let savedCount = 0;
+      const newFormBills = [];
+      for (const it of items) {
+        if (!it.target || it.target === 'skip') continue;
+        if (it.target === 'current_f37') {
+          if (!f37) f37 = freshF37();
+          if (!Array.isArray(f37.bills)) f37.bills = [];
+          f37.bills.push(it.img);
+          savedCount++;
+        } else if (it.target === 'new_f37') {
+          newFormBills.push(it.img);
+          savedCount++;
+        } else {
+          const rec = findMaintById(it.target);
+          if (rec) {
+            if (!Array.isArray(rec.bills)) rec.bills = [];
+            rec.bills.push(it.img);
+            savedCount++;
+          }
+        }
+      }
+      if (newFormBills.length) {
+        f37 = freshF37();
+        f37.bills = newFormBills;
+        maintTab = 'f37';
+      }
+      _splitMaintPdfCtx = null;
+      saveDB(); closeModal(); render();
+      toast(`Attached ${savedCount} maintenance PDF page(s)!`);
     }
 
     function saveF37Record() {
@@ -4574,6 +4741,7 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
             <div class="card-sub">Showing ${list.length} Record(s) ${mFilterMonth !== 'ALL' ? `• ${monthLabel(mFilterMonth)}` : `of ${DB.f37s.length} Active`} ${selRecs.length ? `• ${selRecs.length} Selected` : ''}</div></div>
             <div class="row">
               <button class="btn btn-primary btn-xs" onclick="f37=freshF37();maintTab='f37';render()">+ New F-37</button>
+              <label class="btn btn-purple-soft btn-xs" style="cursor:pointer;">📄 Upload Complete PDF (Auto-Split)<input type="file" multiple class="file-hidden" onchange="uploadMaintCompletePDF('sheet',this)"/></label>
               <button class="btn btn-green btn-xs" onclick="_mExpXlsx()">📊 Export .XLSX</button>
               <button class="btn btn-dark btn-xs" onclick="_mExpPdf(false)">👁️ PDF</button>
               <button class="btn btn-blue-soft btn-xs" onclick="_mExpPdf(true)">📤 Send PDF</button>
@@ -4747,10 +4915,17 @@ create policy "hanp_sync_all" on hanp_cloud_store for all using (true) with chec
           </div>
 
           <div class="row" style="margin-top:12px;">
-            <label class="btn btn-blue-soft btn-xs" style="cursor:pointer;">🧾 Attach Bill Photo (${(f37.bills||[]).length})<input type="file" accept="image/*" style="display:none;" onchange="upF37Bill(this)"/></label>
+            <label class="btn btn-blue-soft btn-xs" style="cursor:pointer;">🧾 Attach Bill / PDF (${(f37.bills||[]).length})<input type="file" multiple class="file-hidden" onchange="upF37Bill(this)"/></label>
+            <label class="btn btn-purple-soft btn-xs" style="cursor:pointer;">📄 Auto-Split PDF Bills<input type="file" multiple class="file-hidden" onchange="uploadMaintCompletePDF('f37',this)"/></label>
             <button class="btn btn-purple-soft btn-xs" onclick="openSigPad('f37')">✍️ Supervisor Sign</button>
             <button class="btn btn-green btn-sm" style="margin-left:auto;" onclick="saveF37Record()">💾 Save Defect Form (F-37)</button>
           </div>
+          ${(f37.bills && f37.bills.length) ? `<div class="row" style="margin-top:10px;padding:8px;background:#f8fafc;border:1px solid var(--border);border-radius:10px;">
+            ${f37.bills.map((bSrc, bIdx) => `<div style="position:relative;display:inline-block;">
+              <img src="${bSrc}" style="width:62px;height:48px;object-fit:cover;border-radius:6px;border:1px solid #cbd5e1;display:block;"/>
+              <button class="btn btn-red btn-xs" style="position:absolute;top:-6px;right:-6px;padding:1px 5px;min-height:18px;font-size:10px;border-radius:999px;" onclick="f37.bills.splice(${bIdx},1);render()">✕</button>
+            </div>`).join('')}
+          </div>` : ''}
         </div>`;
       } else if (maintTab === 'chkwk') {
         const wkMonths = [...new Set(DB.checklistsWeekly.map(w => (w.date || '').slice(0, 7)).filter(Boolean))].sort().reverse();
